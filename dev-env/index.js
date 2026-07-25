@@ -26,48 +26,216 @@ process.env.LANG = process.env.LANG || "C.UTF-8";
 process.env.LC_ALL = process.env.LC_ALL || "C.UTF-8";
 
 // Configuraciones específicas para evitar opciones deprecadas
-process.env.YT_DLP_NO_CALL_HOME = "false"; // Evitar la opción --no-call-home deprecada
+// NO establecer YT_DLP_NO_CALL_HOME - está deprecado en yt-dlp
 process.env.YT_DLP_EXTRACT_FLAT = process.env.YT_DLP_EXTRACT_FLAT || "false";
 process.env.YT_DLP_IGNORE_ERRORS = process.env.YT_DLP_IGNORE_ERRORS || "true";
 process.env.YT_DLP_NO_WARNINGS = process.env.YT_DLP_NO_WARNINGS || "true";
 
-// Función para descargar cookies desde URL
-async function downloadCookies() {
-  const cookiesUrl = process.env.YT_DLP_COOKIES_URL;
-  if (!cookiesUrl) {
-    console.log("⚠️  No se configuró YT_DLP_COOKIES_URL, continuando sin cookies");
-    return;
-  }
+// Cache para no validar cookies múltiples veces (DEBE estar antes de downloadCookies)
+let cookiesValidationCache = { path: null, isValid: false, checked: false };
+// Índice rotatorio para descargar cookies desde múltiples URLS
+let cookieDownloadIndex = 0;
 
+function getCookieDownloadCandidates(url) {
+  if (!url) return [];
+  const candidates = [url];
   try {
-    console.log("🍪 Descargando cookies desde:", cookiesUrl);
-    
-    const cookiesPath = "/app/cookies/youtube.txt";
-    const file = fs.createWriteStream(cookiesPath);
-    
-    const request = https.get(cookiesUrl, (response) => {
-      if (response.statusCode === 200) {
-        response.pipe(file);
-        file.on('finish', () => {
-          file.close();
-          console.log("✅ Cookies descargadas exitosamente");
-          // Configurar la variable para yt-dlp
-          process.env.YT_DLP_COOKIES = cookiesPath;
-        });
-      } else {
-        console.error("❌ Error descargando cookies, código:", response.statusCode);
+    const u = new URL(url);
+    // Si viene URL de GitHub web (blob/gist), intentar variantes raw automáticamente.
+    if (u.hostname === "github.com") {
+      candidates.push(url + (url.includes("?") ? "&raw=1" : "?raw=1"));
+      if (u.pathname.includes("/blob/")) {
+        const rawPath = u.pathname.replace("/blob/", "/");
+        candidates.push(`https://raw.githubusercontent.com${rawPath}`);
       }
-    });
+    }
+    if (u.hostname === "gist.github.com") {
+      candidates.push(url + (url.includes("?") ? "&raw=1" : "?raw=1"));
+      candidates.push(url.replace("gist.github.com", "gist.githubusercontent.com") + "/raw");
+    }
+  } catch {}
+  return [...new Set(candidates)];
+}
 
-    request.on('error', (err) => {
-      console.error("❌ Error descargando cookies:", err.message);
-    });
+function isLikelyHtml(content) {
+  const head = String(content || "").slice(0, 1200).trimStart().toLowerCase();
+  return head.startsWith("<!doctype html") || head.startsWith("<html") || head.includes("<head>");
+}
 
-    // Esperar un poco para que las cookies se descarguen
-    await new Promise(resolve => setTimeout(resolve, 2000));
-  } catch (error) {
-    console.error("❌ Error configurando cookies:", error.message);
+// Función para descargar cookies desde URL (soporta varias URLs y rotación)
+async function downloadCookies() {
+  const envList = process.env.YT_DLP_COOKIES_URLS || process.env.YT_DLP_COOKIES_URL;
+  if (!envList) {
+    console.log("⚠️  No se configuró YT_DLP_COOKIES_URL(S), continuando sin cookies");
+    return false;
   }
+
+  const urls = String(envList).split(/[,;\n\r]+/).map(s => s.trim()).filter(Boolean);
+  if (!urls.length) {
+    console.log("⚠️  No hay URLs válidas en YT_DLP_COOKIES_URLS/YT_DLP_COOKIES_URL");
+    return false;
+  }
+
+  const cookiesPath = "/app/cookies/youtube.txt";
+  const dir = path.dirname(cookiesPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+
+  let lastError = null;
+  const maxCycles = Math.max(1, urls.length);
+
+  // Intentar cada URL en orden rotatorio con backoff exponencial
+  for (let cycle = 0; cycle < maxCycles; cycle++) {
+    const idx = (cookieDownloadIndex + cycle) % urls.length;
+    const baseUrl = urls[idx];
+    const candidates = getCookieDownloadCandidates(baseUrl);
+
+    for (const candidateUrl of candidates) {
+      try {
+        console.log(`🍪 Descargando cookies desde: ${candidateUrl}`);
+        await new Promise((resolve, reject) => {
+          const file = fs.createWriteStream(cookiesPath);
+          const request = https.get(candidateUrl, (response) => {
+            if (response.statusCode === 200) {
+              response.pipe(file);
+              file.on("finish", () => { file.close(); resolve(); });
+              file.on("error", (err) => { file.close(); reject(err); });
+            } else {
+              reject(new Error(`Status ${response.statusCode}`));
+            }
+          });
+          request.on("error", reject);
+          request.setTimeout(12000, () => { request.destroy(); reject(new Error("Timeout descargando cookies")); });
+        });
+
+        const content = fs.readFileSync(cookiesPath, "utf8");
+        if (isLikelyHtml(content)) throw new Error("Se descargó HTML en lugar de cookies (URL no raw)");
+
+        process.env.YT_DLP_COOKIES = cookiesPath;
+        cookiesValidationCache = { checked: false, path: null, isValid: false };
+        const isValid = validateCookiesFile(cookiesPath, true);
+        cookiesValidationCache = { path: cookiesPath, isValid, checked: true };
+
+        if (!isValid) throw new Error("Archivo descargado pero inválido para YouTube");
+
+        const fileSize = fs.statSync(cookiesPath).size;
+        console.log(`✅ Cookies descargadas y validadas (${fileSize} bytes) from ${candidateUrl}`);
+
+        // Avanzar el índice rotatorio para la próxima descarga
+        cookieDownloadIndex = (idx + 1) % urls.length;
+        return true;
+      } catch (err) {
+        lastError = err;
+        console.warn("⚠️  Falló descarga de cookies con URL:", candidateUrl, "-", err?.message || err);
+      }
+    }
+
+    // Backoff exponencial antes de intentar la siguiente URL
+    const backoffMs = Math.min(60 * 1000, Math.pow(2, cycle) * 1000);
+    console.log(`⏳ Esperando ${backoffMs}ms antes del siguiente intento de cookies...`);
+    await sleep(backoffMs);
+  }
+
+  // Si llegamos aquí, no se pudieron descargar cookies válidas
+  delete process.env.YT_DLP_COOKIES;
+  cookiesValidationCache = { path: null, isValid: false, checked: true };
+  console.error("❌ No se pudieron descargar cookies válidas después de varios intentos:", lastError?.message || lastError);
+  return false;
+}
+
+function validateCookiesFile(cookiesPath, verbose = true) {
+  try {
+    if (!cookiesPath || !fs.existsSync(cookiesPath)) {
+      if (verbose) console.warn("⚠️  Cookies: archivo no encontrado:", cookiesPath);
+      return false;
+    }
+    const content = fs.readFileSync(cookiesPath, "utf8");
+    const lines = content.split(/\r?\n/);
+    // Rechazar si es HTML
+    if (isLikelyHtml(content)) {
+      if (verbose) console.warn("⚠️  Cookies: el archivo parece HTML (URL incorrecta/no raw)");
+      return false;
+    }
+
+    // Detectar líneas Netscape reales (tab-separated con 7 columnas) para YouTube.
+    const dataLines = lines.filter(line => line.trim() && !line.startsWith("#"));
+    const validCookieRows = dataLines.filter((line) => {
+      const cols = line.split("\t");
+      return cols.length >= 7 && /youtube\.com/i.test(cols[0]);
+    });
+    const hasYouTube = validCookieRows.length > 0;
+    
+    if (verbose) {
+      if (!hasYouTube) console.warn("⚠️  Cookies: no se detectaron dominios de YouTube");
+      if (hasYouTube) console.log("✅ Cookies: archivo válido con " + validCookieRows.length + " entradas útiles");
+    }
+    return hasYouTube;
+  } catch (error) {
+    if (verbose) console.error("❌ Cookies: error validando archivo:", error.message);
+    return false;
+  }
+}
+
+function getActiveCookiesPath() {
+  const cookiesPath = process.env.YT_DLP_COOKIES;
+  
+  // Si no hay path configurado, retornar null
+  if (!cookiesPath) return null;
+  
+  // Si ya fue validado este path, usar el cache
+  if (cookiesValidationCache.checked && cookiesValidationCache.path === cookiesPath) {
+    return cookiesValidationCache.isValid ? cookiesPath : null;
+  }
+  
+  // Validar el archivo (sin verbose para no spamear logs)
+  const isValid = validateCookiesFile(cookiesPath, false);
+  
+  // Guardar en cache
+  cookiesValidationCache = { path: cookiesPath, isValid, checked: true };
+  
+  // Retornar el path si es válido, null si no
+  return isValid ? cookiesPath : null;
+}
+
+let cookieRefreshInFlight = null;
+let lastCookieRefreshAt = 0;
+// Reduce cooldown so auth blocks trigger a refresh sooner (2 minutes)
+const COOKIE_REFRESH_COOLDOWN_MS = 2 * 60 * 1000;
+
+function isYouTubeAuthBlock(message) {
+  const text = String(message || "");
+  return /Sign in to confirm you're not a bot|Sign in to confirm you’re not a bot|confirm you're not a bot|confirm you’re not a bot|This video may be inappropriate for some users|confirm your age|age/i.test(text);
+}
+
+async function refreshCookiesIfNeeded(reason = "") {
+  const cookiesUrl = process.env.YT_DLP_COOKIES_URL;
+  if (!cookiesUrl) return false;
+
+  if (cookieRefreshInFlight) return cookieRefreshInFlight;
+
+  const now = Date.now();
+  if (now - lastCookieRefreshAt < COOKIE_REFRESH_COOLDOWN_MS) {
+    return false;
+  }
+
+  cookieRefreshInFlight = (async () => {
+    lastCookieRefreshAt = now;
+    try {
+      console.log(`🔄 Refrescando cookies de YouTube${reason ? ` (${reason})` : ""}...`);
+      const ok = await downloadCookies();
+      if (!ok) return false;
+      const active = getActiveCookiesPath();
+      if (!active) return false;
+      console.log(`✅ Cookies refrescadas y activas: ${active}`);
+      return true;
+    } catch (err) {
+      console.error("❌ Error refrescando cookies:", err?.message || err);
+      return false;
+    } finally {
+      cookieRefreshInFlight = null;
+    }
+  })();
+
+  return cookieRefreshInFlight;
 }
 
 // Global error handlers to avoid silent exits
@@ -76,6 +244,21 @@ process.on("unhandledRejection", (reason) => {
 });
 process.on("uncaughtException", (err) => {
   console.error("Uncaught Exception:", err);
+  
+  // Si es un error de yt-dlp conocido, no matar el proceso
+  if (err?.ytdlpError || (err?.message && err.message.includes("yt-dlp error:"))) {
+    console.error("[yt-dlp error] No matando el proceso. Error:", err.message);
+    if (err.originalOutput) {
+      console.error("[yt-dlp output]", err.originalOutput.substring(0, 500));
+    }
+    return; // No re-throw, mantener el proceso vivo
+  }
+  
+  // Para otros errores críticos, salir después de loguear
+  if (err?.message && (err.message.includes("EADDRINUSE") || err.message.includes("MODULE_NOT_FOUND"))) {
+    console.error("Error crítico detectado, saliendo...");
+    process.exit(1);
+  }
 });
 process.on("warning", (w) => {
   console.warn("Warning:", w?.stack || w);
@@ -96,24 +279,67 @@ http.createServer((req, res) => {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const ENQUEUE_DELAY_MS = 4000; // Delay antes de enqueue: YouTube rate limit muy agresivo
-const YT_DLP_BACKOFF_MS = 3500; // Backoff entre resolutiones de URLs
-const MAX_PLAY_RETRIES = 6;
-const RETRY_DELAY_MS = 3000; // Delay entre reintentos
-const PLAYLIST_DELAY_MS = 4500; // Delay después de expandir playlist
-const YT_DLP_SOCKET_TIMEOUT = 30000; // Timeout 30s para yt-dlp (evita cuelgues)
-const YT_DLP_REQUEST_TIMEOUT = 25000; // Timeout 25s para requests HTTP de yt-dlp
+const ENQUEUE_DELAY_MS = 22000; // Delay antes de enqueue: YouTube rate limit (22s base)
+const YT_DLP_BACKOFF_MS = 18000; // Backoff entre resolutiones de URLs (18s base)
+const MAX_PLAY_RETRIES = 2; // Reducido para no martillar YouTube
+const RETRY_DELAY_MS = 9000; // Delay entre reintentos (9s)
+const PLAYLIST_DELAY_MS = 12000; // Delay después de expandir playlist (12s)
+const YT_DLP_SOCKET_TIMEOUT = 50000; // Timeout 50s para yt-dlp (evita cuelgues)
+const YT_DLP_REQUEST_TIMEOUT = 40000; // Timeout 40s para requests HTTP de yt-dlp
 
 const isWindows = process.platform === "win32";
 // Nota: ahora preferimos usar el binario incluido por yt-dlp-exec.
 // PYTHON_CMD queda solo como fallback para entornos que lo requieran.
 const PYTHON_CMD = process.env.PYTHON_CMD || (isWindows ? "py" : "python3");
 const DEFAULT_FFMPEG = process.env.FFMPEG_PATH || (isWindows ? "ffmpeg" : "/usr/bin/ffmpeg");
+const DEFAULT_YT_DLP_UA = process.env.YT_DLP_USER_AGENT || "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
+
+// Small pool of realistic user-agents to rotate per-yt-dlp call. Can be extended with env or config.
+const YT_DLP_USER_AGENTS = [
+  DEFAULT_YT_DLP_UA,
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15",
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:115.0) Gecko/20100101 Firefox/115.0"
+];
+
+function pickUserAgent() {
+  try { return YT_DLP_USER_AGENTS[Math.floor(Math.random() * YT_DLP_USER_AGENTS.length)]; }
+  catch { return DEFAULT_YT_DLP_UA; }
+}
+
+// Proxy pool: parse YT_DLP_PROXIES from env (comma,semicolon or newline separated). Example: http://user:pass@host:port
+const cookieProxyList = (process.env.YT_DLP_PROXIES || "").split(/[,;\n\r]+/).map(s => s.trim()).filter(Boolean);
+function pickProxy() {
+  try {
+    if (!cookieProxyList.length) return null;
+    return cookieProxyList[Math.floor(Math.random() * cookieProxyList.length)];
+  } catch { return null; }
+}
+// Usar un solo `player_client=web` estable para evitar que YouTube interprete
+// la extracción como desde asistentes/voz. Evita combinaciones múltiples.
+const YOUTUBE_PLAYER_CLIENTS = "youtube:player_client=web";
+const YT_DLP_IMPERSONATE = process.env.YT_DLP_IMPERSONATE || "chrome";
 
 const globalInterrupt = { enabled: false, guildId: null };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-let playIntroFlag = true;
-const INTRO_URL = "https://youtu.be/E-hi_52A9MA?si=s0RcA0IW-bIN8Hfp";
+
+function isGuildInterrupted(guildId) {
+  return !!(globalInterrupt.enabled && globalInterrupt.guildId === guildId);
+}
+
+function clearGuildInterrupt(guildId) {
+  if (globalInterrupt.guildId === guildId) {
+    globalInterrupt.enabled = false;
+    globalInterrupt.guildId = null;
+  }
+}
+
+// Agregar variabilidad aleatoria para parecer más humano (±20%)
+const humanDelay = (baseMs) => {
+  const variance = baseMs * 0.2;
+  const randomOffset = (Math.random() * 2 - 1) * variance;
+  return Math.floor(baseMs + randomOffset);
+};
 
 function execFilePromise(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -122,6 +348,152 @@ function execFilePromise(cmd, args, opts = {}) {
       resolve(stdout);
     });
   });
+}
+
+function parseFirstJsonObject(text) {
+  if (!text || typeof text !== "string") return null;
+  try {
+    return JSON.parse(text);
+  } catch {}
+  const firstBrace = text.indexOf("{");
+  const lastBrace = text.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const maybeJson = text.slice(firstBrace, lastBrace + 1);
+    try {
+      return JSON.parse(maybeJson);
+    } catch {}
+  }
+  return null;
+}
+
+function getYtDlpCommandCandidates() {
+  const candidates = [];
+  if (process.env.YT_DLP_PATH) candidates.push(process.env.YT_DLP_PATH);
+  if (!isWindows) candidates.push("/usr/local/bin/yt-dlp", "/usr/bin/yt-dlp", "yt-dlp");
+  else candidates.push("yt-dlp.exe", "yt-dlp");
+  return [...new Set(candidates.filter(Boolean))];
+}
+
+async function runYtDlpJson(args) {
+  let lastErr;
+  const authRegex = /Sign in to confirm you're not a bot|Sign in to confirm you’re not a bot|confirm you're not a bot|confirm you’re not a bot/i;
+
+  // Try native binary candidates first
+  for (const cmd of getYtDlpCommandCandidates()) {
+    try {
+      const out = await execFilePromise(cmd, args, {
+        env: {
+          ...process.env,
+          PYTHONWARNINGS: "ignore",
+          YTDL_NO_UPDATE: "1",
+          YT_DLP_NO_UPDATE: "1"
+        }
+      });
+      const parsed = parseFirstJsonObject(typeof out === "string" ? out : String(out || ""));
+      if (!parsed) throw new Error("yt-dlp devolvió salida sin JSON válido");
+      return parsed;
+    } catch (err) {
+      lastErr = err;
+      // If it's an auth block, try rotating cookies and proxies before giving up
+      const msg = err && (err.message || String(err));
+      if (msg && authRegex.test(msg)) {
+        console.warn('[YtDlp] Detected auth block, attempting cookie rotation and proxy retries');
+        // Attempt several cycles of cookie rotation + proxy trials
+        const maxCycles = Math.max(1, (process.env.YT_DLP_COOKIES_URLS || process.env.YT_DLP_COOKIES_URL || '').split(/[,;\n\r]+/).filter(Boolean).length || 1);
+        const maxProxyTrials = Math.min(5, Math.max(1, cookieProxyList.length));
+
+        for (let cycle = 0; cycle < Math.max(1, maxCycles); cycle++) {
+          try {
+            // Rotate/download cookies (downloadCookies handles rotation index)
+            await downloadCookies();
+          } catch (e) {
+            console.warn('[YtDlp] Cookie rotation/download failed:', e?.message || e);
+          }
+
+          // Try with a set of proxies (including no-proxy)
+          const triedProxies = new Set();
+          for (let p = 0; p < maxProxyTrials + 1; p++) {
+            const proxy = p === 0 ? null : pickProxy();
+            if (proxy) {
+              if (triedProxies.has(proxy)) continue;
+              triedProxies.add(proxy);
+              console.log(`[YtDlp] Trying proxy: ${proxy}`);
+            } else {
+              console.log('[YtDlp] Trying without proxy');
+            }
+
+            try {
+              const out = await execFilePromise(getYtDlpCommandCandidates()[0] || 'yt-dlp', args, {
+                env: {
+                  ...process.env,
+                  PYTHONWARNINGS: 'ignore',
+                  YTDL_NO_UPDATE: '1',
+                  YT_DLP_NO_UPDATE: '1',
+                  ...(proxy ? { YT_DLP_PROXY: proxy } : {})
+                }
+              });
+              const parsed = parseFirstJsonObject(typeof out === 'string' ? out : String(out || ''));
+              if (!parsed) throw new Error('yt-dlp devolvió salida sin JSON válido (proxy trial)');
+              console.log('[YtDlp] Success after cookie/proxy rotation');
+              return parsed;
+            } catch (innerErr) {
+              lastErr = innerErr;
+              const innerMsg = innerErr && (innerErr.message || String(innerErr));
+              console.warn('[YtDlp] Retry with proxy failed:', innerMsg?.substring(0, 200));
+              // small backoff
+              await sleep(1000 * Math.pow(2, p));
+              // if still auth block, continue to next proxy
+              continue;
+            }
+          }
+          // exponential backoff between cycles
+          await sleep(Math.min(30000, 1000 * Math.pow(2, cycle)));
+        }
+      }
+    }
+  }
+
+  // As a last effort, try the ytdlp-exec JS wrapper with same rotation strategy
+  try {
+    const proxy = pickProxy();
+    const opts = {
+      dumpSingleJson: true,
+      ...(proxy ? { proxy } : {}),
+      // leave other options to callers
+    };
+    const out = await ytdlp(args[args.length - 1] || '', opts).catch(e => { throw e; });
+    const parsed = typeof out === 'string' ? parseFirstJsonObject(out) : out;
+    if (parsed) return parsed;
+  } catch (e) {
+    lastErr = lastErr || e;
+  }
+
+  throw lastErr || new Error('No se pudo ejecutar yt-dlp en este entorno');
+}
+
+async function runYtDlpVersion() {
+  let lastErr;
+  for (const cmd of getYtDlpCommandCandidates()) {
+    try {
+      const out = await execFilePromise(cmd, ["--version"]);
+      return String(out || "").trim();
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("No se pudo ejecutar yt-dlp --version");
+}
+
+function pickMostViewedEntry(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const valid = entries.filter((e) => e && e.id);
+  if (!valid.length) return null;
+  valid.sort((a, b) => {
+    const va = Number(a.view_count || a.viewCount || 0);
+    const vb = Number(b.view_count || b.viewCount || 0);
+    return vb - va;
+  });
+  return valid[0];
 }
 
 function sanitizeYouTubeUrl(url) {
@@ -137,37 +509,107 @@ function sanitizeYouTubeUrl(url) {
   return url;
 }
 
+function normalizePlaylistUrl(url) {
+  try {
+    const u = new URL(String(url || ""));
+    if (u.hostname === "music.youtube.com") u.hostname = "www.youtube.com";
+    if (u.pathname === "/playlist") {
+      const list = u.searchParams.get("list");
+      if (list) {
+        u.search = "";
+        u.searchParams.set("list", list);
+      }
+    }
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
 async function getPlaylistItems(url) {
-  // Intentar con yt-dlp-exec (binario incluido). Fallback a python -m yt_dlp si falla
+  // Priorizar binario yt-dlp del sistema (estable en contenedores) con fallback a yt-dlp-exec.
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const opts = {
-        dumpSingleJson: true,
-        flatPlaylist: true,
-        noWarnings: true,
-        quiet: true,
-        // Pasar cookies si existen
-        ...(process.env.YT_DLP_COOKIES ? { cookies: process.env.YT_DLP_COOKIES } : {}),
-        ...(process.env.YT_DLP_USER_AGENT ? { userAgent: process.env.YT_DLP_USER_AGENT } : {}),
-      };
-      let out;
-      try {
-        out = await ytdlp(url, opts);
-      } catch (binErr) {
-        // Fallback a Python (por compatibilidad con algunos deploys)
-        const args = ["-m", "yt_dlp", "-J", "--flat-playlist", "--no-warnings", url];
-        if (process.env.YT_DLP_COOKIES) args.splice(3, 0, "--cookies", process.env.YT_DLP_COOKIES);
-  if (process.env.YT_DLP_USER_AGENT) args.splice(3, 0, "--user-agent", process.env.YT_DLP_USER_AGENT);
-        out = await execFilePromise(PYTHON_CMD, isWindows ? ["-3", ...args] : args);
+      const normalized = String(url || "").replace("music.youtube.com", "www.youtube.com");
+      
+      // Determinar ruta de cookies (con fallback)
+      const basePath = "/app/cookies/youtube.txt";
+      let cookiesPath = getActiveCookiesPath();
+      if (!cookiesPath && fs.existsSync(basePath)) {
+        const isValid = validateCookiesFile(basePath, false);
+        if (isValid) cookiesPath = basePath;
       }
-      const parsed = typeof out === "string" ? JSON.parse(out) : out;
+      
+      const currentUA = process.env.YT_DLP_USER_AGENT || pickUserAgent();
+      const playerClients = YOUTUBE_PLAYER_CLIENTS;
+      const proxy = pickProxy();
+      if (proxy) console.log(`[YtDlp] Using proxy for playlist: ${proxy}`);
+      
+      const args = [
+        "-J",
+        "--flat-playlist",
+        "--no-warnings",
+        "--quiet",
+        "--user-agent", currentUA,
+        "--extractor-args", playerClients,
+        "--geo-bypass",
+        "--force-ipv4",
+        "--socket-timeout", "50",
+        "--read-timeout", "30",
+        "--retries", "5",
+        "--retry-sleep", "2",
+        "--fragment-retries", "5",
+        "--skip-unavailable-fragments",
+        "--referer", "https://www.youtube.com/",
+        "--http-chunk-size", "10485760",
+        normalized
+      ];
+      if (proxy) {
+        args.splice(args.length - 1, 0, "--proxy", proxy);
+      }
+      if (cookiesPath) args.splice(4, 0, "--cookies", cookiesPath);
+
+      let parsed;
+      try {
+        parsed = await runYtDlpJson(args);
+      } catch (cmdErr) {
+        const proxy = pickProxy();
+        if (proxy) console.log(`[YtDlp] Using proxy for playlist (ytdlp): ${proxy}`);
+        const ytdlpOpts = {
+      dumpSingleJson: true,
+      flatPlaylist: true,
+      noWarnings: true,
+      quiet: true,
+      userAgent: currentUA,
+      ...(cookiesPath ? { cookies: cookiesPath } : {}),
+      extractorArgs: playerClients,
+      geoBypass: true,
+      socketTimeout: 50,
+      retries: 5,
+      fragmentRetries: 5,
+      referer: "https://www.youtube.com/"
+        };
+        if (proxy) ytdlpOpts.proxy = proxy;
+        const out = await ytdlp(normalized, ytdlpOpts);
+        parsed = typeof out === "string" ? parseFirstJsonObject(out) : out;
+        if (!parsed) throw cmdErr;
+      }
+
       if (parsed && Array.isArray(parsed.entries)) return parsed.entries.filter(Boolean).map(e => ({ id: e.id, title: e.title }));
       if (parsed && parsed.id) return [{ id: parsed.id, title: parsed.title }];
       return [];
     } catch (err) {
       const msg = err && (err.message || String(err));
+      console.error(`Intento ${attempt + 1}: Error en getPlaylistItems:`, msg?.substring(0, 200));
       if (msg && /EBUSY|resource busy|locked/i.test(msg)) { await sleep(YT_DLP_BACKOFF_MS + attempt * 300); continue; }
-      if (msg && msg.includes("Sign in to confirm you're not a bot")) throw new Error("Error de autenticación de YouTube. Se requieren cookies. Contacta al administrador.");
+      if (isYouTubeAuthBlock(msg)) {
+        const refreshed = await refreshCookiesIfNeeded("playlist auth block");
+        if (refreshed) {
+          await sleep(humanDelay(YT_DLP_BACKOFF_MS));
+          continue;
+        }
+        throw new Error("❌ DETECCIÓN DE BOT: YouTube bloqueó la solicitud. Se requieren cookies NUEVAS o cambio de IP/región.");
+      }
       if (attempt === 2) throw new Error("No se pudo ejecutar yt-dlp después de varios intentos.");
     }
   }
@@ -177,7 +619,7 @@ async function ensureUrlResolutionThrottle() {
   // Forzar un delay mínimo entre resoluciones de URLs para evitar rate limiting de YouTube
   const now = Date.now();
   const elapsed = now - lastUrlResolutionTime;
-  const minDelay = YT_DLP_BACKOFF_MS;
+  const minDelay = humanDelay(YT_DLP_BACKOFF_MS); // Con variabilidad aleatoria
   
   if (elapsed < minDelay) {
     const waitTime = minDelay - elapsed;
@@ -188,20 +630,61 @@ async function ensureUrlResolutionThrottle() {
   lastUrlResolutionTime = Date.now();
 }
 
+async function ensureVoiceConnection(channel, textChannel) {
+  const guildId = channel?.guild?.id;
+  if (!guildId) return;
+
+  const currentVoice = distube.voices?.get?.(guildId);
+  if (currentVoice?.channelId === channel.id) return;
+
+  try {
+    if (currentVoice && currentVoice.channelId !== channel.id) {
+      try { distube.voices.leave(guildId); } catch {}
+    }
+
+    if (typeof distube.voices?.join === "function") {
+      await distube.voices.join(channel);
+      await sleep(300);
+      if (textChannel) await safeSend(textChannel, "🔊 Conectando al canal de voz...");
+    }
+  } catch (err) {
+    console.error("Error asegurando conexión de voz:", err?.message || err);
+    throw err;
+  }
+}
+
 async function tryPlayWithRetries(videoUrl, channel, member, textChannel, maxAttempts = MAX_PLAY_RETRIES) {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      if (globalInterrupt.enabled && globalInterrupt.guildId === channel.guild.id) return { ok: false, err: "Interrupción global activada" };
+      if (isGuildInterrupted(channel.guild.id)) return { ok: false, err: "Interrupción global activada" };
+      await ensureVoiceConnection(channel, textChannel);
       await distube.play(channel, videoUrl, { textChannel, member, skip: false });
       return { ok: true };
     } catch (err) {
       const msg = err && (err.message || String(err));
-      if (globalInterrupt.enabled && globalInterrupt.guildId === channel.guild.id) return { ok: false, err: "Interrupción global activada" };
-      if (msg && (msg.includes("EBUSY") || /yt-dlp/i.test(msg) || /resource busy/i.test(msg) || /locked/i.test(msg))) {
-        await sleep(YT_DLP_BACKOFF_MS + attempt * 300);
+      if (isGuildInterrupted(channel.guild.id)) return { ok: false, err: "Interrupción global activada" };
+
+      // Solo reintentar en errores transitorios reales.
+      const isTransient = !!msg && (
+        /EBUSY|resource busy|locked/i.test(msg) ||
+        /ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENETUNREACH/i.test(msg) ||
+        /HTTP Error 429|Too Many Requests/i.test(msg) ||
+        /temporar|timed out|timeout/i.test(msg)
+      );
+
+      if (isTransient) {
+        console.warn(`⚠️ Reintentando play (${attempt + 1}/${maxAttempts}) por error transitorio: ${String(msg).substring(0, 180)}`);
+        await sleep(humanDelay(YT_DLP_BACKOFF_MS + attempt * 500));
         continue;
       }
-      if (msg && msg.includes("Sign in to confirm you're not a bot")) return { ok: false, err: "Error de autenticación de YouTube. Se requieren cookies. Contacta al administrador." };
+      if (isYouTubeAuthBlock(msg)) {
+        const refreshed = await refreshCookiesIfNeeded("play auth block");
+        if (refreshed && attempt < maxAttempts - 1) {
+          await sleep(humanDelay(YT_DLP_BACKOFF_MS));
+          continue;
+        }
+        return { ok: false, err: "Error de autenticación de YouTube. Se requieren cookies nuevas o un cambio de IP/región." };
+      }
       return { ok: false, err: msg || "Error desconocido" };
     }
   }
@@ -209,7 +692,7 @@ async function tryPlayWithRetries(videoUrl, channel, member, textChannel, maxAtt
 }
 
 // ===== Configuración principal =====
-const TOKEN = process.env.TOKEN;
+const TOKEN = process.env.TOKEN || process.env.DISCORD_TOKEN;
 
 const listaPruebas = ["https://youtu.be/H62lqxqc-I0?si=o9CdtroNggnsLjcD"];
 
@@ -239,34 +722,84 @@ const AUTO_DISCONNECT_DELAY = 1 * 60 * 1000; // 1 minuto en milisegundos
 
 // Si el entrypoint ya descargó/filtró cookies en /app/cookies/youtube.txt, expónlas
 // a yt-dlp antes de instanciar el plugin para que éste pase --cookies automáticamente.
-try {
-  const cookiesPath = "/app/cookies/youtube.txt";
-  
-  // Primero verificar si el entrypoint ya preparó las cookies
-  if (fs.existsSync(cookiesPath)) {
-    const stats = fs.statSync(cookiesPath);
-    if (stats.size > 1000) { // Verificar que no esté vacío
-      process.env.YT_DLP_COOKIES = cookiesPath;
-      console.log(`✅ Cookies detectadas en ${cookiesPath} (${stats.size} bytes)`);
+// DEBE ejecutarse de forma async para permitir await de downloadCookies
+await (async () => {
+  try {
+    // Intentar descargar cookies desde YT_DLP_COOKIES_URL PRIMERO (esta es la autoridad)
+    if (process.env.YT_DLP_COOKIES_URL) {
+      console.log("🍪 Descargando cookies desde URL (YT_DLP_COOKIES_URL)...");
+      try {
+        await downloadCookies();
+      } catch (e) {
+        console.error("❌ Fallo al descargar cookies:", e?.message || e);
+      }
     }
-  }
-  
-  // Si aún no hay cookies, intentar descargar desde YT_DLP_COOKIES_URL
-  if (!process.env.YT_DLP_COOKIES && process.env.YT_DLP_COOKIES_URL) {
-    console.log("🍪 Descargando cookies desde URL...");
-    try {
-      await downloadCookies();
-    } catch (e) {
-      console.error("❌ Fallo al descargar cookies:", e?.message || e);
+    
+    // Validar y cachear lo que tengamos
+    if (process.env.YT_DLP_COOKIES) {
+      const isValid = validateCookiesFile(process.env.YT_DLP_COOKIES, true);
+      if (!isValid) {
+        console.error("❌ Cookies configuradas pero NO son válidas. Limpiando...");
+        delete process.env.YT_DLP_COOKIES;
+        cookiesValidationCache = { path: null, isValid: false, checked: true };
+      }
     }
+  } catch (e) {
+    console.error("Error al configurar cookies:", e?.message || e);
   }
-} catch (e) {
-  console.error("Error al configurar cookies:", e?.message || e);
-}
+})();
 
 // Verificar una última vez que tenemos cookies antes de instanciar el plugin
-if (!process.env.YT_DLP_COOKIES) {
-  console.warn("⚠️  ADVERTENCIA: No se encontraron cookies. yt-dlp puede fallar con algunos videos.");
+const cookiesPath = getActiveCookiesPath();
+if (!cookiesPath) {
+  console.warn("⚠️  ADVERTENCIA: No se encontraron cookies válidas. yt-dlp puede fallar con algunos videos.");
+} else {
+  console.log(`✅ Cookies activas configuradas: ${cookiesPath}`);
+}
+
+// Función para obtener args de yt-dlp con cookies (se llamará dinámicamente)
+function getYtDlpArgsWithCookies() {
+  const basePath = "/app/cookies/youtube.txt";
+  let cookieArg = [];
+  
+  // Intentar usar cookies descargadas primero
+  const activeCookies = getActiveCookiesPath();
+  if (activeCookies) {
+    console.log(`[YtDlp] Usando cookies de: ${activeCookies}`);
+    cookieArg = ['--cookies', activeCookies];
+  } else if (fs.existsSync(basePath)) {
+    // Fallback a cookies estáticas en /app/cookies/youtube.txt
+    const isValid = validateCookiesFile(basePath, false);
+    if (isValid) {
+      console.log(`[YtDlp] Usando cookies estáticas de: ${basePath}`);
+      cookieArg = ['--cookies', basePath];
+    }
+  }
+
+  // User-Agent dinámico (puede ser fijado por env)
+  const currentUA = process.env.YT_DLP_USER_AGENT || pickUserAgent();
+  const playerClients = YOUTUBE_PLAYER_CLIENTS;
+  const proxy = pickProxy();
+  if (proxy) console.log(`[YtDlp] Using proxy: ${proxy}`);
+  const proxyArg = proxy ? ['--proxy', proxy] : [];
+  
+  return [
+    '--format', 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best',
+    '--user-agent', currentUA,
+    '--impersonate', YT_DLP_IMPERSONATE,
+    '--extractor-args', playerClients,
+    '--geo-bypass',
+    '--force-ipv4',
+    '--no-cache-dir',
+    '--referer', 'https://www.youtube.com/',
+    '--socket-timeout', '40',
+    '--retries', '3',
+    '--fragment-retries', '3',
+    '--no-check-certificates',
+    '--no-warnings',
+    ...cookieArg,
+    ...proxyArg
+  ];
 }
 
 // Importar el plugin dinámicamente DESPUÉS de configurar env vars para evitar que se impriman warnings
@@ -274,7 +807,8 @@ const { YtDlpPlugin } = await import("@distube/yt-dlp");
 
 const distube = new DisTube(client, {
   plugins: [new YtDlpPlugin({ 
-    update: false
+    update: false,
+    ytdlpArgs: getYtDlpArgsWithCookies()
   })],
   ffmpeg: DEFAULT_FFMPEG,
   nsfw: false,
@@ -295,11 +829,11 @@ setInterval(async () => {
     try {
       console.log("🔄 Renovando cookies de YouTube...");
       await downloadCookies();
+      getActiveCookiesPath();
       console.log("✅ Cookies renovadas exitosamente");
       
       // Verificar que las cookies se descargaron correctamente
-      const cookiesPath = process.env.YT_DLP_COOKIES || '/app/cookies/youtube.txt';
-      const fs = require('fs');
+      const cookiesPath = getActiveCookiesPath() || '/app/cookies/youtube.txt';
       if (fs.existsSync(cookiesPath)) {
         const stats = fs.statSync(cookiesPath);
         console.log(`📊 Cookies file size: ${stats.size} bytes, modified: ${stats.mtime}`);
@@ -364,6 +898,23 @@ distube
       else {
         try { msg = JSON.stringify(error, (k, v) => (["distube", "voice", "client", "queue"].includes(k) ? "[Circular]" : v)); }
         catch { msg = String(error); }
+      }
+      
+      // Manejar error de parse JSON de yt-dlp
+      if (msg.includes("Unexpected token") && msg.includes("is not valid JSON")) {
+        console.error("[yt-dlp JSON parse error] Probablemente rate limit o cookies expiradas");
+        msg = "Error de yt-dlp: posible rate limit o problema de autenticación. Reintenta en unos segundos.";
+      }
+
+      if (isYouTubeAuthBlock(msg)) {
+        await refreshCookiesIfNeeded("DisTube error handler");
+        msg = "Error de autenticación de YouTube. Se renovaron cookies y se puede reintentar.";
+      }
+      
+      // Manejar error yt-dlp mejorado del patch
+      if (error?.ytdlpError && error?.originalOutput) {
+        console.error("[yt-dlp error capturado]", error.originalOutput);
+        msg = "Error de yt-dlp: " + (error.message || "problema de extracción");
       }
       
       // Si es error de FFmpeg, intentar retry
@@ -458,7 +1009,6 @@ client.on("voiceStateUpdate", (oldState, newState) => {
           // Usar la misma lógica que !interrupt
           globalInterrupt.enabled = true;
           globalInterrupt.guildId = guild.id;
-          playIntroFlag = true;
           
           const queue = distube.getQueue(guild.id);
           if (queue) {
@@ -547,8 +1097,8 @@ client.on("messageCreate", async (message) => {
       checks.push(`ffmpeg: ${first}`);
     } catch (e) { checks.push(`ffmpeg: ERROR (${e?.message || e})`); }
     try {
-      const v = await ytdlp("--version");
-      checks.push(`yt-dlp: ${String(v).trim()}`);
+      const v = await runYtDlpVersion();
+      checks.push(`yt-dlp: ${v}`);
     } catch (e) { checks.push(`yt-dlp: ERROR (${e?.message || e})`); }
     checks.push(`FFMPEG_PATH: ${DEFAULT_FFMPEG}`);
     checks.push(`PYTHONWARNINGS: ${process.env.PYTHONWARNINGS}`);
@@ -579,6 +1129,7 @@ client.on("messageCreate", async (message) => {
   }
 
   if (cmd === "!play") {
+    clearGuildInterrupt(message.guildId);
     const channel = message.member?.voice.channel;
     if (!channel) return message.reply("⚠️ Debes estar en un canal de voz.");
     const me = message.guild?.members?.me;
@@ -590,29 +1141,101 @@ client.on("messageCreate", async (message) => {
     if (!query) return message.reply("⚠️ Debes escribir el nombre de la canción o artista.");
 
     try {
-      if (playIntroFlag) { playIntroFlag = false; await distube.play(channel, INTRO_URL, { member: message.member }); await sleep(1200); }
-
       let isUrl = false; try { new URL(query); isUrl = true; } catch {}
 
       if (isUrl) {
         query = sanitizeYouTubeUrl(query);
-        await distube.play(channel, query, { textChannel: message.channel, member: message.member });
+        const res = await tryPlayWithRetries(query, channel, message.member, message.channel, MAX_PLAY_RETRIES);
+        if (!res.ok) return safeSend(message.channel, `❌ Error al reproducir: ${res.err}`);
       } else {
         await safeSend(message.channel, `🔍 Buscando en YouTube: \`${query}\``);
         try {
-          // Usar yt-dlp-exec para obtener el primer resultado como JSON
-          const out = await ytdlp(`ytsearch1:${query}`, {
-            dumpSingleJson: true,
-            noWarnings: true,
-            quiet: true,
-            ...(process.env.YT_DLP_COOKIES ? { cookies: process.env.YT_DLP_COOKIES } : {}),
-            ...(process.env.YT_DLP_USER_AGENT ? { userAgent: process.env.YT_DLP_USER_AGENT } : {}),
-          });
-          const parsed = typeof out === "string" ? JSON.parse(out) : out;
-          const videoId = parsed?.entries?.[0]?.id || parsed?.id;
-          if (!videoId) return safeSend(message.channel, `❌ No se encontraron resultados para: \`${query}\``);
+          const searchArgs = [
+            "-J",
+            "--flat-playlist",
+            "--ignore-errors",
+            "--no-warnings",
+            "--quiet",
+            "--impersonate", YT_DLP_IMPERSONATE,
+            "--extractor-args", YOUTUBE_PLAYER_CLIENTS,
+            `ytsearch10:${query}`
+          ];
+          const cookiesPath = getActiveCookiesPath();
+          const ua = process.env.YT_DLP_USER_AGENT || pickUserAgent();
+          if (cookiesPath) searchArgs.splice(4, 0, "--cookies", cookiesPath);
+          searchArgs.splice(4, 0, "--user-agent", ua);
+          const proxy = process.env.YT_DLP_PROXY;
+          if (proxy) searchArgs.splice(4, 0, "--proxy", proxy);
+
+          let parsed;
+          try {
+            parsed = await runYtDlpJson(searchArgs);
+          } catch {
+            const ytdlpOpts = {
+              dumpSingleJson: true,
+              flatPlaylist: true,
+              ignoreErrors: true,
+              noWarnings: true,
+              quiet: true,
+              extractorArgs: YOUTUBE_PLAYER_CLIENTS,
+              ...(cookiesPath ? { cookies: cookiesPath } : {}),
+              ...(ua ? { userAgent: ua } : {})
+            };
+            if (proxy) ytdlpOpts.proxy = proxy;
+            const out = await ytdlp(`ytsearch10:${query}`, ytdlpOpts);
+            parsed = typeof out === "string" ? parseFirstJsonObject(out) : out;
+          }
+          if (!parsed) throw new Error("yt-dlp devolvió salida inválida en búsqueda");
+          
+          // Selecciona el resultado con mayor cantidad de vistas.
+          let videoId = null;
+          if (Array.isArray(parsed?.entries)) {
+            const onlyValid = parsed.entries.filter((e) => e && e.id);
+            const best = pickMostViewedEntry(onlyValid);
+            if (best?.id) videoId = best.id;
+          } else if (parsed?.id) {
+            videoId = parsed.id;
+          }
+
+          // Fallback robusto: si ytsearch10 devolvió entradas nulas, probar una búsqueda plana de 1 resultado.
+          if (!videoId) {
+            const fallbackArgs = [
+              "-J",
+              "--flat-playlist",
+              "--ignore-errors",
+              "--no-warnings",
+              "--quiet",
+              "--impersonate", YT_DLP_IMPERSONATE,
+              "--extractor-args", YOUTUBE_PLAYER_CLIENTS,
+              `ytsearch1:${query}`
+            ];
+            const ua2 = process.env.YT_DLP_USER_AGENT || pickUserAgent();
+            const proxy2 = process.env.YT_DLP_PROXY;
+            if (cookiesPath) fallbackArgs.splice(5, 0, "--cookies", cookiesPath);
+            fallbackArgs.splice(5, 0, "--user-agent", ua2);
+            if (proxy2) fallbackArgs.splice(5, 0, "--proxy", proxy2);
+
+            try {
+              const fallbackParsed = await runYtDlpJson(fallbackArgs);
+              if (Array.isArray(fallbackParsed?.entries)) {
+                const first = fallbackParsed.entries.find((e) => e && e.id);
+                if (first?.id) videoId = first.id;
+              } else if (fallbackParsed?.id) {
+                videoId = fallbackParsed.id;
+              }
+            } catch (fallbackErr) {
+              console.error("Fallback de búsqueda falló:", fallbackErr?.message || fallbackErr);
+            }
+          }
+          
+          // Validate that we got a proper video ID (11 characters for YouTube)
+          if (!videoId || videoId.length !== 11) {
+            return safeSend(message.channel, `❌ No se encontraron resultados válidos para: \`${query}\``);
+          }
+          
           const url = `https://www.youtube.com/watch?v=${videoId}`;
-          await distube.play(channel, url, { textChannel: message.channel, member: message.member });
+          const res = await tryPlayWithRetries(url, channel, message.member, message.channel, MAX_PLAY_RETRIES);
+          if (!res.ok) return safeSend(message.channel, `❌ Error al reproducir: ${res.err}`);
         } catch (err) {
           console.error("Error yt-dlp (búsqueda):", err);
           if (err.message && err.message.includes("Sign in to confirm you're not a bot")) return safeSend(message.channel, "❌ Error de autenticación de YouTube. Se requieren cookies. Contacta al administrador.");
@@ -698,7 +1321,6 @@ client.on("messageCreate", async (message) => {
     try {
       globalInterrupt.enabled = true;
       globalInterrupt.guildId = message.guildId;
-      playIntroFlag = true;
       const queue = distube.getQueue(message.guildId);
       if (queue) {
         queue.stop();
@@ -707,7 +1329,6 @@ client.on("messageCreate", async (message) => {
         try { distube.voices.leave(message.guildId); } catch (e) { console.error("Error forzando desconexión:", e); }
       }
       message.channel.send("⛔ **Interrupt ejecutado. Bot reiniciado.**");
-      setTimeout(() => { if (globalInterrupt.guildId === message.guildId) { globalInterrupt.enabled = false; globalInterrupt.guildId = null; } }, 5000);
     } catch (err) {
       console.error("Error en !interrupt:", err);
       message.channel.send(`❌ Error en interrupt: ${err.message}`);
@@ -716,16 +1337,16 @@ client.on("messageCreate", async (message) => {
   }
 
   if (cmd === "!playlist") {
+    clearGuildInterrupt(message.guildId);
     const channel = message.member?.voice.channel;
     if (!channel) return message.reply("⚠️ Debes estar en un canal de voz.");
-    const url = args[0];
+    const url = normalizePlaylistUrl(args[0]);
     if (!url) return message.reply("⚠️ Debes pasar la URL de una playlist o álbum.");
     const me = message.guild?.members?.me;
     const perms = channel.permissionsFor(me ?? client.user.id);
     if (!perms?.has(PermissionFlagsBits.Connect)) return message.reply("❌ No tengo permiso **Conectar**.");
     if (!perms?.has(PermissionFlagsBits.Speak)) return message.reply("❌ No tengo permiso **Hablar**.");
 
-    try { if (playIntroFlag) { playIntroFlag = false; await distube.play(channel, INTRO_URL, { member: message.member }); await sleep(1200); } } catch (err) { console.error("Error reproduciendo intro:", err); }
     await safeSend(message.channel, `📃 Expandiendo playlist: \`${url}\``);
 
     let items;
@@ -739,27 +1360,60 @@ client.on("messageCreate", async (message) => {
 
     let added = 0, skipped = 0, failed = [];
     for (let i = 0; i < items.length; i++) {
-      if (globalInterrupt.enabled && globalInterrupt.guildId === message.guildId) { await safeSend(message.channel, "⛔ **Playlist interrumpida.**"); globalInterrupt.enabled = false; return; }
+      if (isGuildInterrupted(message.guildId)) {
+        await safeSend(message.channel, "⛔ **Playlist interrumpida. Se canceló el agregado restante.**");
+        return;
+      }
       const it = items[i];
       if (!it || !it.id) { skipped++; continue; }
       const videoUrl = `https://www.youtube.com/watch?v=${it.id}`;
 
-      let addedThisSong = false;
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        if (globalInterrupt.enabled && globalInterrupt.guildId === message.guildId) { await safeSend(message.channel, "⛔ **Playlist interrumpida.**"); globalInterrupt.enabled = false; return; }
-        
-        // Throttle antes de intentar agregar la canción
+      try {
+        // Throttle para evitar rate limiting
         await ensureUrlResolutionThrottle();
+        if (isGuildInterrupted(message.guildId)) {
+          await safeSend(message.channel, "⛔ **Playlist interrumpida. Se canceló el agregado restante.**");
+          return;
+        }
         
-        const res = await tryPlayWithRetries(videoUrl, channel, message.member, message.channel, MAX_PLAY_RETRIES);
-        if (res.ok) { added++; addedThisSong = true; break; }
-        else if (res.err && res.err.includes("EBUSY")) { await sleep(500); continue; }
-        else if (res.err && res.err.includes("Interrupción global")) { await safeSend(message.channel, "⛔ **Playlist interrumpida.**"); return; }
-        else { failed.push({ index: i + 1, id: it.id, error: res.err }); await safeSend(message.channel, `❌ Error con canción #${i + 1}: ${res.err}`); break; }
+        if (i === 0) {
+          // PRIMERA CANCIÓN: reproducir para iniciar la cola
+          const res = await tryPlayWithRetries(videoUrl, channel, message.member, message.channel, 1);
+          if (!res.ok) {
+            failed.push({ index: i + 1, id: it.id, error: res.err });
+            await safeSend(message.channel, `❌ Error con canción #${i + 1}: ${res.err}`);
+            skipped++;
+            continue;
+          }
+          added++;
+        } else {
+          // CANCIONES POSTERIORES: usar el mismo flujo robusto de play/retry para encolar.
+          const res = await tryPlayWithRetries(videoUrl, channel, message.member, message.channel, 1);
+          if (!res.ok) {
+            failed.push({ index: i + 1, id: it.id, error: res.err });
+            await safeSend(message.channel, `❌ Error con canción #${i + 1}: ${res.err}`);
+            skipped++;
+            continue;
+          }
+          added++;
+        }
+      } catch (err) {
+        failed.push({ index: i + 1, id: it.id, error: err?.message || String(err) });
+        await safeSend(message.channel, `❌ Error con canción #${i + 1}: ${err?.message || err}`);
+        skipped++;
+      }
+      
+      // Delay reducido entre canciones
+      if (i > 0) {
+        await sleep(Math.random() * 500 + 300); // 300-800ms entre canciones
+      } else {
+        await sleep(humanDelay(ENQUEUE_DELAY_MS));
       }
 
-      if (!addedThisSong) skipped++;
-      await sleep(ENQUEUE_DELAY_MS);
+      if (isGuildInterrupted(message.guildId)) {
+        await safeSend(message.channel, "⛔ **Playlist interrumpida. Se canceló el agregado restante.**");
+        return;
+      }
     }
 
     let resumen = `✅ Playlist procesada. Añadidas: ${added}. Saltadas: ${skipped}.`;
@@ -772,8 +1426,8 @@ client.on("messageCreate", async (message) => {
   }
 });
 
-// Evento ready
-client.once("ready", () => {
+// Evento clientReady (antes era 'ready' pero se deprecó en Discord.js v15)
+client.once("clientReady", () => {
   console.log(`✅ Bot conectado como ${client.user.tag}`);
   console.log(`✅ FFmpeg configurado correctamente (ruta: ${DEFAULT_FFMPEG})`);
   console.log(`✅ Lista de pruebas cargada con ${listaPruebas.length} canciones`);
